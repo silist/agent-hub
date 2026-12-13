@@ -22,30 +22,41 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            linker: musl-gcc
-            apt: musl-tools
+            use_zig: false
           - target: aarch64-unknown-linux-musl
-            linker: aarch64-linux-gnu-gcc
-            apt: gcc-aarch64-linux-gnu
+            use_zig: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Install cross-compile toolchain
+      - name: Install musl-tools (x86_64)
+        if: ${{ !matrix.use_zig }}
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ${{ matrix.apt }}
-      - name: Build static binaries
+          sudo apt-get install -y -qq musl-tools
+      - name: Setup Zig (aarch64 musl cross-compile)
+        if: ${{ matrix.use_zig }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.13.0
+      - name: Install cargo-zigbuild (aarch64 musl cross-compile)
+        if: ${{ matrix.use_zig }}
+        uses: taiki-e/install-action@cargo-zigbuild
+      - name: Build static binaries (x86_64)
+        if: ${{ !matrix.use_zig }}
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
-          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
           cargo build --release --target ${{ matrix.target }} -p agent-hub -p agent-worker
+      - name: Build static binaries (aarch64)
+        if: ${{ matrix.use_zig }}
+        run: |
+          cargo zigbuild --release --target ${{ matrix.target }} -p agent-hub -p agent-worker
       - name: Package release tarballs
         run: |
           TAG="${GITHUB_REF_NAME}"
