@@ -54,3 +54,24 @@ repo = "owner/example-app"
 deploy_dir = "/srv/apps/example-app"
 deploy_cmd = "git fetch origin && git checkout {{branch}} && git pull --ff-only && docker compose up -d --build"
 health_cmd = "docker compose ps --status running -q | grep -q ."
+
+# Optional interactive persistent TUI mode (reuses one live CLI per task tmux session,
+# injects instructions via bracketed paste, detects completion via Stop/notify hooks,
+# and auto-hibernates idle unattached sessions to save RAM):
+#
+# [executors.claude-interactive]
+# command = "/home/youruser/.local/bin/claude"
+# mode = "interactive"
+# hook_source = "claude"
+# base_args = [
+#   "--settings", "/home/youruser/.claude/settings.json",
+#   "--dangerously-skip-permissions"
+# ]
+# resume_flag = "--resume"
+# startup_wait_secs = 6
+# idle_hibernate_secs = 1800
+# auto_push = true
+# timeout_secs = 1800
+#
+# Hook setup in ~/.claude/settings.json (coexists safely with agent-relay):
+# { "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "/home/youruser/.local/agent-hub/bin/agent-worker hook-event --src claude" }] }] } }

@@ -32,19 +32,51 @@ fn default_wrapper_script() -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExecutorConfig {
     pub command: String,
+    /// Execution mode: "oneshot" (default) or "interactive" (persistent TUI + bracketed paste + hook-event).
+    #[serde(default = "default_mode")]
+    pub mode: String,
     #[serde(default)]
     pub base_args: Vec<String>,
-    /// Optional flag preceding prompt content (e.g. "-p"); if empty, prompt is passed as a positional argument.
+    /// Optional flag preceding prompt content (e.g. "-p"); used in oneshot mode.
     #[serde(default)]
     pub prompt_flag: String,
     /// Optional flag for resuming a previous session (e.g. "--resume").
     #[serde(default)]
     pub resume_flag: String,
-    /// Session ID parser strategy: "claude_stream_json" or "none".
+    /// Session ID parser strategy: "claude_stream_json" or "none" (used in oneshot mode).
     #[serde(default = "default_session_parser")]
     pub session_parser: String,
+    /// Hook source for interactive mode: "claude" or "codex".
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub hook_source: String,
+    /// Seconds to wait after starting a fresh interactive TUI before pasting the first prompt.
+    #[serde(default = "default_startup_wait")]
+    pub startup_wait_secs: u64,
+    /// Idle seconds before auto-hibernating an unattached interactive CLI (0 disables).
+    #[serde(default = "default_idle_hibernate")]
+    pub idle_hibernate_secs: u64,
+    /// Auto-push work_branch after a successful interactive turn.
+    #[serde(default = "default_auto_push")]
+    pub auto_push: bool,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+}
+
+fn default_mode() -> String {
+    "oneshot".to_string()
+}
+
+fn default_startup_wait() -> u64 {
+    6
+}
+
+fn default_idle_hibernate() -> u64 {
+    1800
+}
+
+fn default_auto_push() -> bool {
+    true
 }
 
 fn default_session_parser() -> String {

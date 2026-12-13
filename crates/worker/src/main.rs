@@ -1,5 +1,6 @@
 mod config;
 mod deploy;
+mod hook;
 mod runner;
 
 use agent_protocol::{
@@ -10,9 +11,10 @@ use anyhow::Result;
 use config::WorkerConfig;
 use futures_util::{SinkExt, StreamExt};
 use runner::{RunnerBackend, TmuxRunner};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{interval, sleep, Duration};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -23,8 +25,19 @@ fn init_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let cli_args: Vec<String> = env::args().collect();
+    if cli_args.get(1).map(|s| s.as_str()) == Some("hook-event") {
+        let code = hook::handle_hook_event_cli(&cli_args[2..]);
+        std::process::exit(code);
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     init_crypto_provider();
 
     tracing_subscriber::fmt()
@@ -41,6 +54,33 @@ async fn main() -> Result<()> {
     let runner = Arc::new(TmuxRunner);
     let token = env::var(&cfg.hub_ws_token_env).unwrap_or_default();
     let seen_runs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    // Background idle-hibernation reaper for unattached interactive TUI sessions
+    let reaper_idle = idle_sessions.clone();
+    tokio::spawn(async move {
+        let mut tick = interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let mut due = Vec::new();
+            {
+                let guard = reaper_idle.lock().await;
+                let now = Instant::now();
+                for (sess, (since, limit_secs)) in guard.iter() {
+                    if *limit_secs > 0 && now.duration_since(*since).as_secs() >= *limit_secs {
+                        due.push(sess.clone());
+                    }
+                }
+            }
+            for sess in due {
+                if runner::hibernate_session_if_idle(&sess) {
+                    info!("Auto-hibernated idle interactive session: {sess}");
+                    reaper_idle.lock().await.remove(&sess);
+                }
+            }
+        }
+    });
 
     let mut backoff = 1u64;
     loop {
@@ -114,6 +154,7 @@ async fn main() -> Result<()> {
                                         runner.clone(),
                                         tx.clone(),
                                         seen_runs.clone(),
+                                        idle_sessions.clone(),
                                     ).await;
                                 }
                             } else if matches!(msg, Message::Close(_)) {
@@ -140,6 +181,7 @@ async fn handle_hub_command(
     runner: Arc<TmuxRunner>,
     tx: mpsc::UnboundedSender<String>,
     seen_runs: Arc<Mutex<HashSet<String>>>,
+    idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
 ) {
     match env.msg_type.as_str() {
         "dispatch_run" => {
@@ -165,9 +207,24 @@ async fn handle_hub_command(
                     let _ = tx.send(s);
                 }
 
+                let session_for_idle = started.runner_session.clone();
+                idle_sessions.lock().await.remove(&session_for_idle);
+                let idle_tracker = idle_sessions.clone();
                 tokio::spawn(async move {
+                    let hibernate_secs = cfg
+                        .executors
+                        .get(&req.executor)
+                        .filter(|e| e.mode.eq_ignore_ascii_case("interactive"))
+                        .map(|e| e.idle_hibernate_secs)
+                        .unwrap_or(0);
                     match runner::execute_run_in_tmux(&runner, &cfg, &req).await {
-                        Ok((_sess, _wt, finished)) => {
+                        Ok((sess, _wt, finished)) => {
+                            if hibernate_secs > 0 {
+                                idle_tracker
+                                    .lock()
+                                    .await
+                                    .insert(sess, (Instant::now(), hibernate_secs));
+                            }
                             if let Ok(s) = serde_json::to_string(&WsEnvelope::new(
                                 "run_finished",
                                 serde_json::to_value(&finished).unwrap(),

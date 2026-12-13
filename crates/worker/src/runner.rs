@@ -1,9 +1,11 @@
-use crate::config::WorkerConfig;
+use crate::config::{ExecutorConfig, WorkerConfig};
+use crate::hook::HookTurnEvent;
 use agent_protocol::{DispatchRunPayload, RunFinishedPayload};
 use anyhow::{anyhow, Context, Result};
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use tokio::time::{sleep, Duration};
 
 /// Extensible execution backend abstraction (default: TmuxRunner; future: Docker, systemd-run, PTY).
@@ -144,7 +146,7 @@ pub async fn execute_run_in_tmux(
         exec = req.executor,
         orch = req.orchestrator_id,
     );
-    fs::write(&prompt_file, prompt_content)?;
+    fs::write(&prompt_file, &prompt_content)?;
     let _ = fs::remove_file(&done_marker);
 
     // 3. Create or reuse tmux session
@@ -185,6 +187,19 @@ pub async fn execute_run_in_tmux(
                 &format!("cat >> {}", log_path.display()),
             ])
             .status();
+    }
+
+    if exec_cfg.mode.eq_ignore_ascii_case("interactive") {
+        let finished = execute_interactive_in_tmux(
+            &session,
+            &root,
+            &worktree_path,
+            exec_cfg,
+            req,
+            &prompt_content,
+        )
+        .await?;
+        return Ok((session, worktree_path.display().to_string(), finished));
     }
 
     // 4. Launch generic run-wrapper.sh inside tmux
@@ -268,5 +283,339 @@ fn read_log_tail(path: &PathBuf, max_bytes: usize) -> Option<String> {
     } else {
         let start = raw.ceil_char_boundary(raw.len() - max_bytes);
         Some(raw[start..].to_string())
+    }
+}
+
+pub fn is_shell_command(cmd: &str) -> bool {
+    let base = cmd.trim().rsplit('/').next().unwrap_or(cmd.trim());
+    matches!(base, "bash" | "zsh" | "sh" | "fish" | "dash" | "ash" | "")
+}
+
+fn tmux_pane_info(session: &str) -> Option<(String, String, String)> {
+    let out = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            session,
+            "#{session_attached}\t#{pane_current_command}\t#{pane_in_mode}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let parts: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].to_string(),
+        parts[1].to_string(),
+        parts[2].to_string(),
+    ))
+}
+
+fn tmux_bracketed_paste(session: &str, buf_name: &str, text: &str) -> Result<()> {
+    let mut child = Command::new("tmux")
+        .args(["load-buffer", "-b", buf_name, "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to spawn tmux load-buffer")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!("tmux load-buffer failed: {stderr}"));
+    }
+
+    let paste_out = Command::new("tmux")
+        .args(["paste-buffer", "-p", "-b", buf_name, "-t", session, "-d"])
+        .output()
+        .context("failed to run tmux paste-buffer")?;
+    if !paste_out.status.success() {
+        let stderr = String::from_utf8_lossy(&paste_out.stderr).trim().to_string();
+        return Err(anyhow!("tmux paste-buffer failed: {stderr}"));
+    }
+    Ok(())
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn capture_pane_tail(session: &str, lines: i32) -> Option<String> {
+    let out = Command::new("tmux")
+        .args([
+            "capture-pane",
+            "-pt",
+            session,
+            "-S",
+            &format!("-{lines}"),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn git_output(worktree: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+async fn execute_interactive_in_tmux(
+    session: &str,
+    work_root: &Path,
+    worktree_path: &Path,
+    exec_cfg: &ExecutorConfig,
+    req: &DispatchRunPayload,
+    prompt_content: &str,
+) -> Result<RunFinishedPayload> {
+    let events_dir = work_root.join("events");
+    fs::create_dir_all(&events_dir)?;
+    let event_file = events_dir.join(format!("{}.event.json", req.task_id));
+    let active_run_file = events_dir.join(format!("{}.active_run", req.task_id));
+
+    let _ = fs::remove_file(&event_file);
+    fs::write(&active_run_file, &req.run_id)?;
+
+    // Process liveness guard: never paste instructions into a bare shell
+    let (_, current_cmd, in_mode) = tmux_pane_info(session)
+        .ok_or_else(|| anyhow!("unable to inspect tmux pane for session {session}"))?;
+    if in_mode == "1" {
+        let _ = Command::new("tmux")
+            .args(["send-keys", "-t", session, "q"])
+            .status();
+        sleep(Duration::from_millis(200)).await;
+    }
+
+    let mut launched_fresh = false;
+    if is_shell_command(&current_cmd) {
+        let mut cmd_parts = vec![
+            format!("AGENT_HUB_TASK_ID={}", shell_single_quote(&req.task_id)),
+            format!(
+                "AGENT_HUB_EVENT_DIR={}",
+                shell_single_quote(&events_dir.display().to_string())
+            ),
+            shell_single_quote(&exec_cfg.command),
+        ];
+        let mut skip_next = false;
+        for arg in &exec_cfg.base_args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            match arg.as_str() {
+                "--output-format" | "--input-format" => {
+                    skip_next = true;
+                }
+                "--verbose" | "-p" | "--print" => {}
+                other => cmd_parts.push(shell_single_quote(other)),
+            }
+        }
+        if req.resume && !exec_cfg.resume_flag.is_empty() {
+            if let Some(sid) = req.executor_session_id.as_deref() {
+                if !sid.trim().is_empty() {
+                    cmd_parts.push(shell_single_quote(&exec_cfg.resume_flag));
+                    cmd_parts.push(shell_single_quote(sid));
+                }
+            }
+        }
+        let launch_line = cmd_parts.join(" ");
+        Command::new("tmux")
+            .args(["send-keys", "-t", session, &launch_line, "C-m"])
+            .status()
+            .context("failed to launch interactive CLI in tmux")?;
+        launched_fresh = true;
+    }
+
+    if launched_fresh {
+        sleep(Duration::from_secs(exec_cfg.startup_wait_secs.max(2))).await;
+        // Verify CLI actually stayed alive after launch
+        if let Some((_, post_cmd, _)) = tmux_pane_info(session) {
+            if is_shell_command(&post_cmd) {
+                let _ = fs::remove_file(&active_run_file);
+                return Ok(RunFinishedPayload {
+                    run_id: req.run_id.clone(),
+                    task_id: req.task_id.clone(),
+                    status: "failed".to_string(),
+                    exit_code: 1,
+                    executor_session_id: req.executor_session_id.clone(),
+                    latest_commit: git_output(worktree_path, &["rev-parse", "HEAD"]),
+                    diff_summary: None,
+                    log_tail: capture_pane_tail(session, 60)
+                        .or_else(|| Some("Interactive CLI exited immediately after launch.".to_string())),
+                });
+            }
+        }
+    }
+
+    // Inject instruction via bracketed paste + Enter (same proven pattern as agent-relay)
+    let buf_name = format!("agent-hub-{}", req.task_id);
+    tmux_bracketed_paste(session, &buf_name, prompt_content)?;
+    sleep(Duration::from_millis(400)).await;
+    Command::new("tmux")
+        .args(["send-keys", "-t", session, "Enter"])
+        .status()
+        .context("tmux send-keys Enter failed")?;
+
+    // Wait for Stop / notify hook event
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(exec_cfg.timeout_secs);
+    while tokio::time::Instant::now() < deadline {
+        if event_file.exists() {
+            let raw = fs::read_to_string(&event_file)?;
+            let _ = fs::remove_file(&event_file);
+            let _ = fs::remove_file(&active_run_file);
+            let ev: HookTurnEvent = serde_json::from_str(&raw)?;
+
+            let mut exit_code = 0;
+            let mut log_body = ev.text;
+
+            if let Some(verify_cmd) = req.verify_cmd.as_deref() {
+                if !verify_cmd.trim().is_empty() {
+                    let vout = Command::new("bash")
+                        .args(["-lc", verify_cmd])
+                        .current_dir(worktree_path)
+                        .output();
+                    match vout {
+                        Ok(o) => {
+                            if !o.status.success() {
+                                exit_code = o.status.code().unwrap_or(1);
+                                let combined = format!(
+                                    "{}\n{}",
+                                    String::from_utf8_lossy(&o.stdout),
+                                    String::from_utf8_lossy(&o.stderr)
+                                );
+                                log_body.push_str(&format!(
+                                    "\n\n[verify_cmd failed (exit={exit_code})]\n{}",
+                                    combined.trim()
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            exit_code = 1;
+                            log_body.push_str(&format!("\n\n[verify_cmd spawn error: {e}]"));
+                        }
+                    }
+                }
+            }
+
+            if exit_code == 0 && exec_cfg.auto_push && !req.work_branch.is_empty() {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(worktree_path)
+                    .args(["push", "-u", "origin", &req.work_branch])
+                    .output();
+            }
+
+            let latest_commit = git_output(worktree_path, &["rev-parse", "HEAD"]);
+            let diff_summary = git_output(
+                worktree_path,
+                &["diff", "--stat", &format!("{}...HEAD", req.base_branch)],
+            );
+            let sid = ev.session_id.or_else(|| req.executor_session_id.clone());
+
+            return Ok(RunFinishedPayload {
+                run_id: req.run_id.clone(),
+                task_id: req.task_id.clone(),
+                status: if exit_code == 0 {
+                    "succeeded".to_string()
+                } else {
+                    "failed".to_string()
+                },
+                exit_code,
+                executor_session_id: sid,
+                latest_commit,
+                diff_summary,
+                log_tail: Some(log_body),
+            });
+        }
+
+        // Detect unexpected interactive CLI crash back to shell
+        if let Some((_, cur_cmd, _)) = tmux_pane_info(session) {
+            if is_shell_command(&cur_cmd) {
+                let _ = fs::remove_file(&active_run_file);
+                return Ok(RunFinishedPayload {
+                    run_id: req.run_id.clone(),
+                    task_id: req.task_id.clone(),
+                    status: "failed".to_string(),
+                    exit_code: 1,
+                    executor_session_id: req.executor_session_id.clone(),
+                    latest_commit: git_output(worktree_path, &["rev-parse", "HEAD"]),
+                    diff_summary: None,
+                    log_tail: capture_pane_tail(session, 60)
+                        .or_else(|| Some("Interactive CLI exited before emitting hook event.".to_string())),
+                });
+            }
+        }
+
+        sleep(Duration::from_millis(1500)).await;
+    }
+
+    let _ = fs::remove_file(&active_run_file);
+    Ok(RunFinishedPayload {
+        run_id: req.run_id.clone(),
+        task_id: req.task_id.clone(),
+        status: "failed".to_string(),
+        exit_code: 124,
+        executor_session_id: req.executor_session_id.clone(),
+        latest_commit: git_output(worktree_path, &["rev-parse", "HEAD"]),
+        diff_summary: Some("Timed out waiting for interactive hook event.".to_string()),
+        log_tail: capture_pane_tail(session, 60),
+    })
+}
+
+/// Gracefully exits an idle, unattached interactive CLI inside tmux to reclaim RAM.
+/// Next dispatch will seamlessly resurrect the session via `--resume <session_id>`.
+pub fn hibernate_session_if_idle(session: &str) -> bool {
+    let Some((attached, cmd, _)) = tmux_pane_info(session) else {
+        return false;
+    };
+    if attached != "0" || is_shell_command(&cmd) {
+        return false;
+    }
+    let _ = Command::new("tmux")
+        .args(["send-keys", "-t", session, "/exit", "Enter"])
+        .status();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_common_shells() {
+        assert!(is_shell_command("zsh"));
+        assert!(is_shell_command("/bin/bash"));
+        assert!(is_shell_command(""));
+        assert!(!is_shell_command("claude"));
+        assert!(!is_shell_command("node"));
     }
 }
