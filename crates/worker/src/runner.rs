@@ -1,11 +1,12 @@
 use crate::config::{ExecutorConfig, WorkerConfig};
 use crate::hook::HookTurnEvent;
-use agent_protocol::{DispatchRunPayload, RunFinishedPayload};
+use agent_protocol::{DispatchRunPayload, LogChunkPayload, RunFinishedPayload, WsEnvelope};
 use anyhow::{anyhow, Context, Result};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use tokio::sync::mpsc;
 use tokio::time::{sleep, Duration};
 
 /// Extensible execution backend abstraction (default: TmuxRunner; future: Docker, systemd-run, PTY).
@@ -59,10 +60,98 @@ impl RunnerBackend for TmuxRunner {
     }
 }
 
+fn emit_log_chunk(
+    tx: &mpsc::UnboundedSender<String>,
+    run_id: &str,
+    task_id: &str,
+    text: &str,
+) {
+    let cleaned = strip_ansi(text);
+    if cleaned.trim().is_empty() {
+        return;
+    }
+    let payload = LogChunkPayload {
+        run_id: run_id.to_string(),
+        task_id: task_id.to_string(),
+        text: cleaned,
+    };
+    if let Ok(s) = serde_json::to_string(&WsEnvelope::new(
+        "log_chunk",
+        serde_json::to_value(&payload).unwrap(),
+    )) {
+        let _ = tx.send(s);
+    }
+}
+
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some('k') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn read_new_log_bytes(path: &Path, offset: &mut u64, max_bytes: usize) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= *offset {
+        return None;
+    }
+    file.seek(SeekFrom::Start(*offset)).ok()?;
+    let to_read = ((len - *offset) as usize).min(max_bytes);
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).ok()?;
+    *offset += n as u64;
+    if n == 0 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[..n]).to_string())
+}
+
 pub async fn execute_run_in_tmux(
     runner: &TmuxRunner,
     cfg: &WorkerConfig,
     req: &DispatchRunPayload,
+    tx: &mpsc::UnboundedSender<String>,
 ) -> Result<(String, String, RunFinishedPayload)> {
     let exec_cfg = cfg
         .executors
@@ -89,6 +178,12 @@ pub async fn execute_run_in_tmux(
     let prompt_file = worktree_path.join(".agent-prompt.md");
 
     // 1. Ensure bare mirror & isolated worktree
+    emit_log_chunk(
+        tx,
+        &req.run_id,
+        &req.task_id,
+        &format!("[agent-worker] Syncing repository {}...\n", req.repo),
+    );
     if !bare_path.exists() {
         let clone_url = cfg.resolve_git_url(&req.repo);
         let out = Command::new("git")
@@ -111,6 +206,15 @@ pub async fn execute_run_in_tmux(
     }
 
     if !worktree_path.exists() {
+        emit_log_chunk(
+            tx,
+            &req.run_id,
+            &req.task_id,
+            &format!(
+                "[agent-worker] Creating worktree on branch {} (base {})...\n",
+                req.work_branch, req.base_branch
+            ),
+        );
         let out = Command::new("git")
             .args([
                 "-C",
@@ -197,6 +301,7 @@ pub async fn execute_run_in_tmux(
             exec_cfg,
             req,
             &prompt_content,
+            tx,
         )
         .await?;
         return Ok((session, worktree_path.display().to_string(), finished));
@@ -224,15 +329,32 @@ pub async fn execute_run_in_tmux(
         cfg.wrapper_script,
     );
 
+    let mut log_offset = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    emit_log_chunk(
+        tx,
+        &req.run_id,
+        &req.task_id,
+        &format!(
+            "[agent-worker] Launched executor '{}' in tmux session '{}'\n",
+            req.executor, session
+        ),
+    );
+
     Command::new("tmux")
         .args(["send-keys", "-t", &session, &cmd_line, "C-m"])
         .status()
         .context("tmux send-keys failed")?;
 
-    // 5. Wait for done marker file
+    // 5. Wait for done marker file while streaming live log chunks to Hub
     let deadline = tokio::time::Instant::now() + Duration::from_secs(exec_cfg.timeout_secs);
     while tokio::time::Instant::now() < deadline {
+        if let Some(chunk) = read_new_log_bytes(&log_path, &mut log_offset, 4096) {
+            emit_log_chunk(tx, &req.run_id, &req.task_id, &chunk);
+        }
         if done_marker.exists() {
+            if let Some(chunk) = read_new_log_bytes(&log_path, &mut log_offset, 8192) {
+                emit_log_chunk(tx, &req.run_id, &req.task_id, &chunk);
+            }
             let raw = fs::read_to_string(&done_marker)?;
             let parsed: serde_json::Value = serde_json::from_str(&raw)?;
             let exit_code = parsed["exit_code"].as_i64().unwrap_or(1) as i32;
@@ -277,7 +399,7 @@ pub async fn execute_run_in_tmux(
 }
 
 fn read_log_tail(path: &PathBuf, max_bytes: usize) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = strip_ansi(&fs::read_to_string(path).ok()?);
     if raw.len() <= max_bytes {
         Some(raw)
     } else {
@@ -396,6 +518,7 @@ async fn execute_interactive_in_tmux(
     exec_cfg: &ExecutorConfig,
     req: &DispatchRunPayload,
     prompt_content: &str,
+    tx: &mpsc::UnboundedSender<String>,
 ) -> Result<RunFinishedPayload> {
     let events_dir = work_root.join("events");
     fs::create_dir_all(&events_dir)?;
@@ -485,9 +608,36 @@ async fn execute_interactive_in_tmux(
         .status()
         .context("tmux send-keys Enter failed")?;
 
-    // Wait for Stop / notify hook event
+    emit_log_chunk(
+        tx,
+        &req.run_id,
+        &req.task_id,
+        &format!(
+            "[agent-worker] Injected instruction into interactive tmux session '{}'\n",
+            session
+        ),
+    );
+
+    // Wait for Stop / notify hook event while streaming periodic pane progress
     let deadline = tokio::time::Instant::now() + Duration::from_secs(exec_cfg.timeout_secs);
+    let mut last_snapshot = String::new();
+    let mut poll_count: u32 = 0;
     while tokio::time::Instant::now() < deadline {
+        poll_count = poll_count.wrapping_add(1);
+        if poll_count % 4 == 0 {
+            if let Some(snap) = capture_pane_tail(session, 25) {
+                if snap != last_snapshot {
+                    let tail_preview = snap.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                    emit_log_chunk(
+                        tx,
+                        &req.run_id,
+                        &req.task_id,
+                        &format!("[live snapshot]\n{tail_preview}\n"),
+                    );
+                    last_snapshot = snap;
+                }
+            }
+        }
         if event_file.exists() {
             let raw = fs::read_to_string(&event_file)?;
             let _ = fs::remove_file(&event_file);
@@ -609,6 +759,12 @@ pub fn hibernate_session_if_idle(session: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_ansi_escape_codes() {
+        let raw = "\x1b[1m\x1b[34m#\x1b[00m hello\r\n\x1b]2;title\x1b\\world";
+        assert_eq!(strip_ansi(raw), "# hello\nworld");
+    }
 
     #[test]
     fn detects_common_shells() {

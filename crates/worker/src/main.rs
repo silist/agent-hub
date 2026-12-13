@@ -224,7 +224,7 @@ async fn handle_hub_command(
                         .filter(|e| e.mode.eq_ignore_ascii_case("interactive"))
                         .map(|e| e.idle_hibernate_secs)
                         .unwrap_or(0);
-                    let run_result = runner::execute_run_in_tmux(&runner, &cfg, &req).await;
+                    let run_result = runner::execute_run_in_tmux(&runner, &cfg, &req, &tx).await;
                     in_flight_tracker.lock().await.remove(&req.run_id);
                     match run_result {
                         Ok((sess, _wt, finished)) => {

@@ -43,8 +43,16 @@ for line in sys.stdin:
         obj = json.loads(line)
         if obj.get("type") == "assistant":
             for blk in obj.get("message", {}).get("content", []):
-                if blk.get("type") == "text":
+                btype = blk.get("type")
+                if btype == "text":
                     print(blk.get("text", ""), flush=True)
+                elif btype == "tool_use":
+                    name = blk.get("name", "tool")
+                    inp = blk.get("input") or {}
+                    hint = inp.get("command") or inp.get("file_path") or inp.get("path") or inp.get("pattern") or ""
+                    if isinstance(hint, str) and len(hint) > 120:
+                        hint = hint[:120] + "..."
+                    print(f"[tool] {name}: {hint}" if hint else f"[tool] {name}", flush=True)
         elif obj.get("type") == "result":
             print("\n[result]", obj.get("result", ""), flush=True)
     except Exception:
