@@ -89,12 +89,18 @@ pub async fn execute_run_in_tmux(
     // 1. Ensure bare mirror & isolated worktree
     if !bare_path.exists() {
         let clone_url = cfg.resolve_git_url(&req.repo);
-        let st = Command::new("git")
+        let out = Command::new("git")
             .args(["clone", "--bare", &clone_url, bare_path.to_str().unwrap()])
-            .status()
-            .context("git clone --bare failed")?;
-        if !st.success() {
-            return Err(anyhow!("git clone --bare failed for {}", req.repo));
+            .output()
+            .context("git clone --bare failed to spawn")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "git clone --bare failed for {} ({}): {}",
+                req.repo,
+                clone_url,
+                stderr
+            ));
         }
     } else {
         let _ = Command::new("git")
@@ -103,7 +109,7 @@ pub async fn execute_run_in_tmux(
     }
 
     if !worktree_path.exists() {
-        let st = Command::new("git")
+        let out = Command::new("git")
             .args([
                 "-C",
                 bare_path.to_str().unwrap(),
@@ -114,10 +120,16 @@ pub async fn execute_run_in_tmux(
                 worktree_path.to_str().unwrap(),
                 &req.base_branch,
             ])
-            .status()
-            .context("git worktree add failed")?;
-        if !st.success() {
-            return Err(anyhow!("git worktree add failed for {}", req.task_id));
+            .output()
+            .context("git worktree add failed to spawn")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "git worktree add failed for {} (base={}): {}",
+                req.task_id,
+                req.base_branch,
+                stderr
+            ));
         }
     }
 
@@ -144,7 +156,7 @@ pub async fn execute_run_in_tmux(
         .unwrap_or(false);
 
     if !has_session {
-        let st = Command::new("tmux")
+        let out = Command::new("tmux")
             .args([
                 "new-session",
                 "-d",
@@ -153,10 +165,13 @@ pub async fn execute_run_in_tmux(
                 "-c",
                 worktree_path.to_str().unwrap(),
             ])
-            .status()
-            .context("tmux new-session failed")?;
-        if !st.success() {
-            return Err(anyhow!("failed to create tmux session {session}"));
+            .output()
+            .context("tmux new-session failed to spawn")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "failed to create tmux session {session}: {stderr}"
+            ));
         }
         let _ = Command::new("tmux")
             .args(["set-option", "-t", &session, "remain-on-exit", "on"])

@@ -3,8 +3,8 @@ mod deploy;
 mod runner;
 
 use agent_protocol::{
-    CancelRunPayload, DispatchDeployPayload, DispatchRunPayload, RunStartedPayload,
-    WorkerHeartbeatPayload, WorkerRegisterPayload, WsEnvelope,
+    CancelRunPayload, DispatchDeployPayload, DispatchRunPayload, RunFinishedPayload,
+    RunStartedPayload, WorkerHeartbeatPayload, WorkerRegisterPayload, WsEnvelope,
 };
 use anyhow::Result;
 use config::WorkerConfig;
@@ -176,7 +176,23 @@ async fn handle_hub_command(
                             }
                         }
                         Err(e) => {
-                            error!("execute_run_in_tmux failed: {e}");
+                            error!("execute_run_in_tmux failed: {e:#}");
+                            let failed = RunFinishedPayload {
+                                run_id: req.run_id.clone(),
+                                task_id: req.task_id.clone(),
+                                status: "failed".to_string(),
+                                exit_code: -1,
+                                executor_session_id: None,
+                                latest_commit: None,
+                                diff_summary: None,
+                                log_tail: Some(format!("[agent-worker] preflight/execution error: {e:#}")),
+                            };
+                            if let Ok(s) = serde_json::to_string(&WsEnvelope::new(
+                                "run_finished",
+                                serde_json::to_value(&failed).unwrap(),
+                            )) {
+                                let _ = tx.send(s);
+                            }
                         }
                     }
                 });
