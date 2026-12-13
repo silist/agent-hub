@@ -141,18 +141,29 @@ async fn handle_incoming_frame(
                     p.log_tail.as_deref(),
                     false,
                 );
-                let recipient = state
-                    .db
-                    .get_task(&p.task_id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.created_by)
+                let task_rec = state.db.get_task(&p.task_id).ok().flatten();
+                let recipient = task_rec
+                    .as_ref()
+                    .map(|t| t.created_by.clone())
                     .unwrap_or_else(|| default_orch.to_string());
+                let tmux_line = task_rec
+                    .as_ref()
+                    .and_then(|t| t.runner_session.as_deref())
+                    .map(|s| format!("\nTmux: `tmux attach -t {}`", s))
+                    .unwrap_or_default();
+                let session_line = p
+                    .executor_session_id
+                    .as_deref()
+                    .or_else(|| task_rec.as_ref().and_then(|t| t.executor_session_id.as_deref()))
+                    .map(|s| format!("\nSession: `{}`", s))
+                    .unwrap_or_default();
                 let summary = format!(
-                    "Run `{}` finished with status `{}` (exit_code={}).\n\nCommit: `{}`\n\nDiff:\n```text\n{}\n```",
+                    "Run `{}` finished with status `{}` (exit_code={}).{}{} \n\nCommit: `{}`\n\nDiff:\n```text\n{}\n```",
                     p.run_id,
                     p.status,
                     p.exit_code,
+                    tmux_line,
+                    session_line,
                     p.latest_commit.as_deref().unwrap_or("none"),
                     p.diff_summary.as_deref().unwrap_or("(no diff)")
                 );

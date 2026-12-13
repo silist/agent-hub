@@ -311,16 +311,24 @@ async fn call_dispatch_task(
         .ok_or("Missing required field: executor")?;
     let requested_worker = args.get("worker_id").and_then(|v| v.as_str());
     let instruction = args.get("instruction").and_then(|v| v.as_str());
-    let resume = args
-        .get("resume")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let explicit_resume = args.get("resume").and_then(|v| v.as_bool());
 
     let task = state
         .db
         .get_task(task_id)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Task not found: {task_id}"))?;
+
+    let prev_executor = task.assignee.split_once(':').map(|(_, ex)| ex);
+    let has_session = task
+        .executor_session_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let resume = match explicit_resume {
+        Some(v) => v,
+        None => has_session && prev_executor == Some(executor),
+    };
 
     if task.manual_override {
         return Err(format!(
@@ -377,7 +385,8 @@ async fn call_dispatch_task(
     Ok(json!({
         "run": run,
         "selected_worker": worker.worker_id,
-        "worker_online_delivered": delivered
+        "worker_online_delivered": delivered,
+        "resumed": resume
     }))
 }
 
@@ -553,7 +562,7 @@ fn tool_definitions(role: &AuthRole) -> Vec<Value> {
                     "executor": { "type": "string", "description": "Executor name registered by the target worker (discover via list_workers)." },
                     "worker_id": { "type": "string", "description": "Optional worker ID; auto-selected if omitted." },
                     "instruction": { "type": "string" },
-                    "resume": { "type": "boolean", "default": false }
+                    "resume": { "type": "boolean", "description": "Resume existing executor session. Defaults to true automatically when the task already has a session ID on the same executor; pass false to force a fresh session." }
                 },
                 "additionalProperties": false
             }

@@ -85,6 +85,10 @@ if [ "${EXIT_CODE}" -eq 0 ] && [ -n "${AGENT_WORK_BRANCH:-}" ]; then
   git push -u origin "${AGENT_WORK_BRANCH}" 2>&1 || true
 fi
 
+if [ -z "${EXTRACTED_SID}" ] && [ -n "${AGENT_SESSION_ID:-}" ]; then
+  EXTRACTED_SID="${AGENT_SESSION_ID}"
+fi
+
 python3 - "${DONE_FILE}" "${EXIT_CODE}" "${EXTRACTED_SID}" "${LATEST_COMMIT}" "${DIFF_SUMMARY}" << 'PYEOF'
 import json, sys
 done_file, exit_code, sid, commit, diff_summary = sys.argv[1:6]
@@ -99,3 +103,24 @@ with open(done_file, "w", encoding="utf-8") as f:
 PYEOF
 
 echo "[agent-worker] Finished (exit_code=${EXIT_CODE}, session_id=${EXTRACTED_SID:-none})"
+if [ -n "${EXTRACTED_SID}" ] && [ -n "${AGENT_RESUME_FLAG:-}" ]; then
+  INTERACTIVE_ARGS=()
+  SKIP_NEXT=0
+  for arg in "${BASE_ARR[@]}"; do
+    if [ "${SKIP_NEXT}" -eq 1 ]; then
+      SKIP_NEXT=0
+      continue
+    fi
+    case "${arg}" in
+      --output-format|--input-format)
+        SKIP_NEXT=1
+        ;;
+      --verbose|-p|--print)
+        ;;
+      *)
+        INTERACTIVE_ARGS+=("${arg}")
+        ;;
+    esac
+  done
+  echo "[agent-worker] Interactive takeover: cd '$(pwd)' && ${AGENT_CMD} ${INTERACTIVE_ARGS[*]} ${AGENT_RESUME_FLAG} ${EXTRACTED_SID}"
+fi
