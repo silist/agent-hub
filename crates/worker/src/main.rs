@@ -54,6 +54,7 @@ async fn async_main() -> Result<()> {
     let runner = Arc::new(TmuxRunner);
     let token = env::var(&cfg.hub_ws_token_env).unwrap_or_default();
     let seen_runs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let in_flight_runs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -115,14 +116,16 @@ async fn async_main() -> Result<()> {
                 let hb_tx = tx.clone();
                 let hb_wid = cfg.worker_id.clone();
                 let hb_runner = runner.clone();
+                let hb_in_flight = in_flight_runs.clone();
                 let hb_handle = tokio::spawn(async move {
                     let mut tick = interval(Duration::from_secs(30));
                     loop {
                         tick.tick().await;
                         let sessions = hb_runner.list_active_sessions();
+                        let active_count = hb_in_flight.lock().await.len() as i64;
                         let hb = WorkerHeartbeatPayload {
                             worker_id: hb_wid.clone(),
-                            active_runs: sessions.len() as i64,
+                            active_runs: active_count,
                             active_sessions: sessions,
                             load_avg: None,
                         };
@@ -154,6 +157,7 @@ async fn async_main() -> Result<()> {
                                         runner.clone(),
                                         tx.clone(),
                                         seen_runs.clone(),
+                                        in_flight_runs.clone(),
                                         idle_sessions.clone(),
                                     ).await;
                                 }
@@ -181,6 +185,7 @@ async fn handle_hub_command(
     runner: Arc<TmuxRunner>,
     tx: mpsc::UnboundedSender<String>,
     seen_runs: Arc<Mutex<HashSet<String>>>,
+    in_flight_runs: Arc<Mutex<HashSet<String>>>,
     idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
 ) {
     match env.msg_type.as_str() {
@@ -209,7 +214,9 @@ async fn handle_hub_command(
 
                 let session_for_idle = started.runner_session.clone();
                 idle_sessions.lock().await.remove(&session_for_idle);
+                in_flight_runs.lock().await.insert(req.run_id.clone());
                 let idle_tracker = idle_sessions.clone();
+                let in_flight_tracker = in_flight_runs.clone();
                 tokio::spawn(async move {
                     let hibernate_secs = cfg
                         .executors
@@ -217,7 +224,9 @@ async fn handle_hub_command(
                         .filter(|e| e.mode.eq_ignore_ascii_case("interactive"))
                         .map(|e| e.idle_hibernate_secs)
                         .unwrap_or(0);
-                    match runner::execute_run_in_tmux(&runner, &cfg, &req).await {
+                    let run_result = runner::execute_run_in_tmux(&runner, &cfg, &req).await;
+                    in_flight_tracker.lock().await.remove(&req.run_id);
+                    match run_result {
                         Ok((sess, _wt, finished)) => {
                             if hibernate_secs > 0 {
                                 idle_tracker

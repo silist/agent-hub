@@ -26,7 +26,7 @@ impl RunnerBackend for TmuxRunner {
         match out {
             Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .filter(|l| l.starts_with("agent-"))
+                .filter(|l| l.starts_with("agent-t-"))
                 .map(|s| s.to_string())
                 .collect(),
             _ => Vec::new(),
