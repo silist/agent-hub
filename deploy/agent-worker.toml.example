@@ -1,0 +1,36 @@
+worker_id = "worker-1"
+display_name = "Home Linux Worker"
+hub_ws_url = "wss://hub.example.com/ws/worker"
+hub_ws_token_env = "AGENT_HUB_WS_TOKEN"
+work_root = "/srv/agent-work"
+default_git_host = "https://github.com"
+wrapper_script = "/usr/local/bin/agent-run-wrapper.sh"
+
+# Example 1: Claude Code with custom profile & stream-json session resume
+[executors.claude-default]
+command = "claude"
+base_args = [
+  "--settings", "~/.claude/settings.json",
+  "--dangerously-skip-permissions",
+  "--output-format", "stream-json"
+]
+prompt_flag = "-p"
+resume_flag = "--resume"
+session_parser = "claude_stream_json"
+timeout_secs = 1800
+
+# Example 2: Any generic CLI coding agent (Codex, OpenCode, Aider, Antigravity, etc.)
+[executors.generic-cli]
+command = "my-agent-cli"
+base_args = ["--print"]
+prompt_flag = ""
+resume_flag = ""
+session_parser = "none"
+timeout_secs = 1800
+
+# Whitelisted deployment targets (the worker never executes arbitrary shell commands from the network)
+[deploy_targets.example-app]
+repo = "owner/example-app"
+deploy_dir = "/srv/apps/example-app"
+deploy_cmd = "git fetch origin && git checkout {{branch}} && git pull --ff-only && docker compose up -d --build"
+health_cmd = "curl -fsS http://127.0.0.1:8080/health"

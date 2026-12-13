@@ -1,0 +1,14 @@
+[Unit]
+Description=Agent Worker Daemon (tmux + git worktree + whitelisted deployer)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=AGENT_HUB_WS_TOKEN=replace-with-worker-ws-token
+ExecStart=/usr/local/bin/agent-worker /etc/agent-hub/agent-worker.toml
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

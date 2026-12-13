@@ -1,0 +1,64 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            linker: musl-gcc
+            apt: musl-tools
+          - target: aarch64-unknown-linux-musl
+            linker: aarch64-linux-gnu-gcc
+            apt: gcc-aarch64-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cross-compile toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ${{ matrix.apt }}
+      - name: Build static binaries
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p agent-hub -p agent-worker
+      - name: Package release tarballs
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/agent-hub dist/agent-hub
+          cp target/${{ matrix.target }}/release/agent-worker dist/agent-worker
+          tar -czf "dist/agent-hub-${TAG}-${{ matrix.target }}.tar.gz" \
+            -C dist agent-hub \
+            -C "${GITHUB_WORKSPACE}" deploy/agent-hub.env.example deploy/agent-hub.service deploy/Caddyfile.example deploy/nginx-agent-hub.conf.example
+          tar -czf "dist/agent-worker-${TAG}-${{ matrix.target }}.tar.gz" \
+            -C dist agent-worker \
+            -C "${GITHUB_WORKSPACE}" scripts/run-wrapper.sh deploy/agent-worker.toml.example deploy/agent-worker.service
+      - name: Upload Release Assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz

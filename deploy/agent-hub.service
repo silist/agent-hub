@@ -1,0 +1,15 @@
+[Unit]
+Description=Agent Hub (MCP + OAuth 2.1 + Worker WS Control Plane)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/agent-hub/agent-hub.env
+WorkingDirectory=/var/lib/agent-hub
+ExecStart=/usr/local/bin/agent-hub
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

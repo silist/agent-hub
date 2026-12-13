@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+.env
+*.env
+!deploy/*.env.example
+nas-worker.toml
+.DS_Store
