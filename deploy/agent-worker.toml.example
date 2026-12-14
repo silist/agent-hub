@@ -6,6 +6,9 @@ work_root = "/srv/agent-work"
 # Use "https://github.com" for HTTPS/PAT, or "ssh://git@github.com" for SSH key auth
 default_git_host = "https://github.com"
 wrapper_script = "/usr/local/bin/agent-run-wrapper.sh"
+# Auto-kill unattached `agent-t-*` tmux sessions that have returned to an idle shell prompt
+# after this many seconds (default: 43200 = 12h; set to 0 to disable)
+idle_kill_session_secs = 43200
 
 # Example 1: Claude Code (--verbose is required with -p + --output-format stream-json)
 [executors.claude-default]

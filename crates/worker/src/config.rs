@@ -15,6 +15,10 @@ pub struct WorkerConfig {
     pub default_git_host: String,
     #[serde(default = "default_wrapper_script")]
     pub wrapper_script: String,
+    /// Idle seconds before auto-killing an unattached `agent-t-*` tmux session
+    /// that has returned to an idle shell prompt (default: 43200 = 12h; 0 disables).
+    #[serde(default = "default_idle_kill_session")]
+    pub idle_kill_session_secs: u64,
     #[serde(default)]
     pub executors: BTreeMap<String, ExecutorConfig>,
     #[serde(default)]
@@ -27,6 +31,10 @@ fn default_git_host() -> String {
 
 fn default_wrapper_script() -> String {
     "/usr/local/bin/agent-run-wrapper.sh".to_string()
+}
+
+fn default_idle_kill_session() -> u64 {
+    43_200
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -124,5 +132,40 @@ impl WorkerConfig {
                 .push(target_name.clone());
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_toml(extra: &str) -> String {
+        format!(
+            r#"
+worker_id = "w1"
+display_name = "Worker 1"
+hub_ws_url = "wss://hub.example.com/ws/worker"
+hub_ws_token_env = "TOKEN"
+work_root = "/tmp/work"
+{extra}
+"#
+        )
+    }
+
+    #[test]
+    fn idle_kill_session_secs_defaults_to_12_hours() {
+        let cfg: WorkerConfig = toml::from_str(&minimal_toml("")).unwrap();
+        assert_eq!(cfg.idle_kill_session_secs, 43_200);
+    }
+
+    #[test]
+    fn idle_kill_session_secs_is_configurable_and_zero_disables() {
+        let custom: WorkerConfig =
+            toml::from_str(&minimal_toml("idle_kill_session_secs = 7200")).unwrap();
+        assert_eq!(custom.idle_kill_session_secs, 7200);
+
+        let disabled: WorkerConfig =
+            toml::from_str(&minimal_toml("idle_kill_session_secs = 0")).unwrap();
+        assert_eq!(disabled.idle_kill_session_secs, 0);
     }
 }
