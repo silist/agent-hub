@@ -55,6 +55,8 @@ async fn async_main() -> Result<()> {
     let token = env::var(&cfg.hub_ws_token_env).unwrap_or_default();
     let seen_runs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let in_flight_runs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let active_handles: Arc<Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
@@ -194,6 +196,7 @@ async fn async_main() -> Result<()> {
                                             outbox_tx.clone(),
                                             seen_runs.clone(),
                                             in_flight_runs.clone(),
+                                            active_handles.clone(),
                                             idle_sessions.clone(),
                                         ).await;
                                     }
@@ -229,6 +232,7 @@ async fn handle_hub_command(
     tx: mpsc::UnboundedSender<String>,
     seen_runs: Arc<Mutex<HashSet<String>>>,
     in_flight_runs: Arc<Mutex<HashSet<String>>>,
+    active_handles: Arc<Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>>,
     idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
 ) {
     match env.msg_type.as_str() {
@@ -260,7 +264,10 @@ async fn handle_hub_command(
                 in_flight_runs.lock().await.insert(req.run_id.clone());
                 let idle_tracker = idle_sessions.clone();
                 let in_flight_tracker = in_flight_runs.clone();
-                tokio::spawn(async move {
+                let handles_tracker = active_handles.clone();
+                let task_id_key = req.task_id.clone();
+                let run_id_key = req.run_id.clone();
+                let handle = tokio::spawn(async move {
                     let hibernate_secs = cfg
                         .executors
                         .get(&req.executor)
@@ -269,6 +276,7 @@ async fn handle_hub_command(
                         .unwrap_or(0);
                     let run_result = runner::execute_run_in_tmux(&runner, &cfg, &req, &tx).await;
                     in_flight_tracker.lock().await.remove(&req.run_id);
+                    handles_tracker.lock().await.remove(&req.task_id);
                     match run_result {
                         Ok((sess, _wt, finished)) => {
                             if hibernate_secs > 0 {
@@ -305,11 +313,34 @@ async fn handle_hub_command(
                         }
                     }
                 });
+                active_handles
+                    .lock()
+                    .await
+                    .insert(task_id_key, (run_id_key, handle));
             }
         }
         "cancel_run" => {
             if let Ok(req) = serde_json::from_value::<CancelRunPayload>(env.payload) {
-                runner.cancel_session(&req.runner_session);
+                info!(
+                    "Cancelling task {} (session={}, kill_session={})",
+                    req.task_id, req.runner_session, req.kill_session
+                );
+                if let Some((old_run_id, h)) = active_handles.lock().await.remove(&req.task_id) {
+                    h.abort();
+                    in_flight_runs.lock().await.remove(&old_run_id);
+                }
+                if !req.run_id.is_empty() {
+                    in_flight_runs.lock().await.remove(&req.run_id);
+                }
+                idle_sessions.lock().await.remove(&req.runner_session);
+                let events_dir = std::path::PathBuf::from(&cfg.work_root).join("events");
+                let _ = std::fs::remove_file(events_dir.join(format!("{}.active_run", req.task_id)));
+                let _ = std::fs::remove_file(events_dir.join(format!("{}.event.json", req.task_id)));
+                if req.kill_session {
+                    runner.kill_session(&req.runner_session);
+                } else {
+                    runner.cancel_session(&req.runner_session);
+                }
             }
         }
         "dispatch_deploy" => {

@@ -14,6 +14,7 @@ pub trait RunnerBackend: Send + Sync {
     fn list_active_sessions(&self) -> Vec<String>;
     fn session_name(&self, task_id: &str, repo: &str) -> String;
     fn cancel_session(&self, session: &str);
+    fn kill_session(&self, session: &str);
 }
 
 #[derive(Debug, Default, Clone)]
@@ -56,6 +57,12 @@ impl RunnerBackend for TmuxRunner {
     fn cancel_session(&self, session: &str) {
         let _ = Command::new("tmux")
             .args(["send-keys", "-t", session, "C-c"])
+            .status();
+    }
+
+    fn kill_session(&self, session: &str) {
+        let _ = Command::new("tmux")
+            .args(["kill-session", "-t", session])
             .status();
     }
 }

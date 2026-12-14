@@ -1,6 +1,6 @@
 use crate::oauth::{authenticate_mcp_request, AuthRole};
 use crate::AppState;
-use agent_protocol::{DispatchDeployPayload, DispatchRunPayload, WsEnvelope};
+use agent_protocol::{CancelRunPayload, DispatchDeployPayload, DispatchRunPayload, WsEnvelope};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -109,6 +109,7 @@ async fn handle_tool_call(state: &AppState, role: &AuthRole, id: Value, params: 
         "post_message" => call_post_message(state, &args),
         "dispatch_task" => call_dispatch_task(state, orch_id, &args).await,
         "request_deploy" => call_request_deploy(state, &args).await,
+        "cancel_task" => call_cancel_task(state, orch_id, &args).await,
         _ => Err(format!("Unknown tool: {name}")),
     };
 
@@ -449,6 +450,97 @@ async fn call_request_deploy(state: &AppState, args: &Value) -> Result<Value, St
     }))
 }
 
+
+async fn call_cancel_task(
+    state: &AppState,
+    orch_id: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    let task_id = args
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .ok_or("Missing required field: task_id")?;
+    let kill_session = args
+        .get("kill_session")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let reason = args
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Cancelled by orchestrator");
+
+    let task = state
+        .db
+        .get_task(task_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("Task not found: {task_id}"))?;
+    let latest_run = state.db.latest_run(task_id).map_err(|e| e.to_string())?;
+
+    state
+        .db
+        .cancel_task_runs(task_id)
+        .map_err(|e| e.to_string())?;
+
+    let worker_id = latest_run
+        .as_ref()
+        .map(|r| r.worker_id.clone())
+        .or_else(|| task.assignee.split_once(':').map(|(w, _)| w.to_string()))
+        .or_else(|| {
+            if !task.assignee.is_empty() && task.assignee != "unassigned" {
+                Some(task.assignee.clone())
+            } else {
+                None
+            }
+        });
+    let run_id = latest_run
+        .as_ref()
+        .map(|r| r.run_id.clone())
+        .unwrap_or_default();
+
+    let mut worker_notified = false;
+    if let (Some(wid), Some(session)) = (worker_id.as_deref(), task.runner_session.as_deref()) {
+        if !session.trim().is_empty() {
+            let payload = CancelRunPayload {
+                run_id: run_id.clone(),
+                task_id: task_id.to_string(),
+                runner_session: session.to_string(),
+                kill_session,
+            };
+            let env = WsEnvelope::new("cancel_run", serde_json::to_value(&payload).unwrap());
+            worker_notified = state.ws_hub.send_to_worker(wid, env).await;
+        }
+    }
+
+    let action_desc = if kill_session {
+        "killed tmux session"
+    } else {
+        "sent Ctrl-C interrupt"
+    };
+    let _ = state.db.post_message(
+        task_id,
+        orch_id,
+        None,
+        "status_update",
+        &format!(
+            "Task cancelled ({action_desc}; worker_notified={worker_notified}). Reason: {reason}"
+        ),
+        Some(&json!({
+            "kill_session": kill_session,
+            "worker_notified": worker_notified
+        })),
+        None,
+    );
+
+    Ok(json!({
+        "task_id": task_id,
+        "status": "cancelled",
+        "worker_id": worker_id,
+        "runner_session": task.runner_session,
+        "kill_session": kill_session,
+        "worker_notified": worker_notified
+    }))
+}
+
 fn tool_definitions(role: &AuthRole) -> Vec<Value> {
     let mut tools = vec![
         json!({
@@ -563,6 +655,24 @@ fn tool_definitions(role: &AuthRole) -> Vec<Value> {
                     "worker_id": { "type": "string", "description": "Optional worker ID; auto-selected if omitted." },
                     "instruction": { "type": "string" },
                     "resume": { "type": "boolean", "description": "Resume existing executor session. Defaults to true automatically when the task already has a session ID on the same executor; pass false to force a fresh session." }
+                },
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "cancel_task",
+            "description": "Cancel a running or stuck task and interrupt or kill its worker tmux session to immediately free processes and memory.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["task_id"],
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "kill_session": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), runs tmux kill-session to terminate all processes in the session; when false, sends Ctrl-C while keeping the tmux session alive."
+                    },
+                    "reason": { "type": "string" }
                 },
                 "additionalProperties": false
             }

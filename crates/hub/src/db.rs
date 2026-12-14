@@ -606,6 +606,21 @@ impl Db {
         Ok(())
     }
 
+    pub fn cancel_task_runs(&self, task_id: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE task_runs SET status = 'cancelled', finished_at = COALESCE(finished_at, ?2)
+             WHERE task_id = ?1 AND status IN ('queued', 'running')",
+            params![task_id, now],
+        )?;
+        conn.execute(
+            "UPDATE tasks SET status = 'cancelled', updated_at = ?2 WHERE task_id = ?1",
+            params![task_id, now],
+        )?;
+        Ok(())
+    }
+
     pub fn latest_run(&self, task_id: &str) -> Result<Option<TaskRunRecord>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(

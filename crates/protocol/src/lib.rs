@@ -120,6 +120,8 @@ pub struct CancelRunPayload {
     pub run_id: String,
     pub task_id: String,
     pub runner_session: String,
+    #[serde(default)]
+    pub kill_session: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
