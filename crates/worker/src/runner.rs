@@ -2,6 +2,7 @@ use crate::config::{ExecutorConfig, WorkerConfig};
 use crate::hook::HookTurnEvent;
 use agent_protocol::{DispatchRunPayload, LogChunkPayload, RunFinishedPayload, WsEnvelope};
 use anyhow::{anyhow, Context, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -416,7 +417,12 @@ fn read_log_tail(path: &PathBuf, max_bytes: usize) -> Option<String> {
 }
 
 pub fn is_shell_command(cmd: &str) -> bool {
-    let base = cmd.trim().rsplit('/').next().unwrap_or(cmd.trim());
+    let base = cmd
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(cmd.trim())
+        .trim_start_matches('-');
     matches!(base, "bash" | "zsh" | "sh" | "fish" | "dash" | "ash" | "")
 }
 
@@ -763,6 +769,167 @@ pub fn hibernate_session_if_idle(session: &str) -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TmuxSessionSnapshot {
+    pub name: String,
+    pub attached: u32,
+    pub activity_epoch: u64,
+    pub all_panes_idle_shell: bool,
+}
+
+/// Parses `tmux list-panes -a -F "#{session_name}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_dead}"`
+/// and aggregates pane state per managed `agent-t-*` tmux session.
+pub fn parse_tmux_panes_snapshot(stdout: &str) -> Vec<TmuxSessionSnapshot> {
+    let mut by_session: BTreeMap<String, TmuxSessionSnapshot> = BTreeMap::new();
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 5 {
+            continue;
+        }
+        let name = parts[0].trim();
+        if !name.starts_with("agent-t-") {
+            continue;
+        }
+        let attached = parts[1].trim().parse::<u32>().unwrap_or(1);
+        let activity_epoch = parts[2].trim().parse::<u64>().unwrap_or(0);
+        let pane_cmd = parts[3];
+        let pane_dead = parts[4].trim() == "1";
+        let pane_idle_shell = pane_dead || is_shell_command(pane_cmd);
+
+        by_session
+            .entry(name.to_string())
+            .and_modify(|entry| {
+                entry.attached = entry.attached.max(attached);
+                entry.activity_epoch = entry.activity_epoch.max(activity_epoch);
+                entry.all_panes_idle_shell &= pane_idle_shell;
+            })
+            .or_insert(TmuxSessionSnapshot {
+                name: name.to_string(),
+                attached,
+                activity_epoch,
+                all_panes_idle_shell: pane_idle_shell,
+            });
+    }
+    by_session.into_values().collect()
+}
+
+/// Lists all Agent Hub managed (`agent-t-*`) tmux sessions with attach/activity/pane state.
+pub fn list_managed_tmux_sessions() -> Vec<TmuxSessionSnapshot> {
+    let out = Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_dead}",
+        ])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            parse_tmux_panes_snapshot(&String::from_utf8_lossy(&o.stdout))
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Tracks managed tmux sessions and selects unattached idle-shell sessions
+/// that have remained idle for at least `idle_kill_secs`.
+#[derive(Debug, Default)]
+pub struct IdleShellCleanupTracker {
+    last_busy_epoch: HashMap<String, u64>,
+}
+
+impl IdleShellCleanupTracker {
+    pub fn select_sessions_to_kill(
+        &mut self,
+        sessions: &[TmuxSessionSnapshot],
+        active_sessions: &HashSet<String>,
+        now_epoch: u64,
+        idle_kill_secs: u64,
+    ) -> Vec<String> {
+        if idle_kill_secs == 0 {
+            self.last_busy_epoch.clear();
+            return Vec::new();
+        }
+
+        let live_names: HashSet<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
+        self.last_busy_epoch
+            .retain(|name, _| live_names.contains(name.as_str()));
+
+        let mut to_kill = Vec::new();
+        for s in sessions {
+            if active_sessions.contains(&s.name) || s.attached > 0 || !s.all_panes_idle_shell {
+                self.last_busy_epoch.insert(s.name.clone(), now_epoch);
+                continue;
+            }
+
+            let last_active = s
+                .activity_epoch
+                .max(self.last_busy_epoch.get(&s.name).copied().unwrap_or(0));
+            if last_active == 0 {
+                self.last_busy_epoch.insert(s.name.clone(), now_epoch);
+                continue;
+            }
+
+            if now_epoch.saturating_sub(last_active) >= idle_kill_secs {
+                to_kill.push(s.name.clone());
+            }
+        }
+        to_kill
+    }
+
+    pub fn forget(&mut self, session: &str) {
+        self.last_busy_epoch.remove(session);
+    }
+}
+
+/// Re-verifies right before killing that the tmux session is still unattached and
+/// every pane is at an idle shell (or dead), preventing TOCTOU races with manual attach.
+pub fn kill_session_if_idle_shell(session: &str) -> bool {
+    let list_target = format!("={session}:");
+    let kill_target = format!("={session}");
+    let out = Command::new("tmux")
+        .args([
+            "list-panes",
+            "-s",
+            "-t",
+            &list_target,
+            "-F",
+            "#{session_attached}\t#{pane_current_command}\t#{pane_dead}",
+        ])
+        .output();
+    let Ok(o) = out else {
+        return false;
+    };
+    if !o.status.success() {
+        return false;
+    }
+
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let mut saw_pane = false;
+    for line in stdout.lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() != 3 {
+            return false;
+        }
+        saw_pane = true;
+        let attached = parts[0].trim().parse::<u32>().unwrap_or(1);
+        let pane_cmd = parts[1];
+        let pane_dead = parts[2].trim() == "1";
+        if attached > 0 || (!pane_dead && !is_shell_command(pane_cmd)) {
+            return false;
+        }
+    }
+    if !saw_pane {
+        return false;
+    }
+
+    Command::new("tmux")
+        .args(["kill-session", "-t", &kill_target])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,9 +943,116 @@ mod tests {
     #[test]
     fn detects_common_shells() {
         assert!(is_shell_command("zsh"));
+        assert!(is_shell_command("-zsh"));
         assert!(is_shell_command("/bin/bash"));
+        assert!(is_shell_command("-bash"));
         assert!(is_shell_command(""));
         assert!(!is_shell_command("claude"));
         assert!(!is_shell_command("node"));
+    }
+
+    #[test]
+    fn parses_managed_tmux_panes_and_aggregates_multi_pane_sessions() {
+        let raw = "personal-work\t0\t1000\tzsh\t0
+agent-t-1-repo\t0\t1000\tzsh\t0
+agent-t-2-repo\t0\t1000\tbash\t0
+agent-t-2-repo\t0\t1050\tvim\t0
+agent-t-3-repo\t1\t2000\tbash\t0
+agent-t-4-repo\t0\t1500\tclaude\t1
+";
+
+        let snaps = parse_tmux_panes_snapshot(raw);
+        assert_eq!(snaps.len(), 4);
+
+        assert_eq!(snaps[0].name, "agent-t-1-repo");
+        assert_eq!(snaps[0].attached, 0);
+        assert_eq!(snaps[0].activity_epoch, 1000);
+        assert!(snaps[0].all_panes_idle_shell);
+
+        assert_eq!(snaps[1].name, "agent-t-2-repo");
+        assert_eq!(snaps[1].activity_epoch, 1050);
+        assert!(!snaps[1].all_panes_idle_shell);
+
+        assert_eq!(snaps[2].name, "agent-t-3-repo");
+        assert_eq!(snaps[2].attached, 1);
+        assert!(snaps[2].all_panes_idle_shell);
+
+        // Dead pane with remain-on-exit counts as idle shell
+        assert_eq!(snaps[3].name, "agent-t-4-repo");
+        assert!(snaps[3].all_panes_idle_shell);
+
+        // Unparseable attached field fails closed (treated as attached = 1)
+        let bad_attached = parse_tmux_panes_snapshot("agent-t-5-repo\t?\t1000\tzsh\t0\n");
+        assert_eq!(bad_attached.len(), 1);
+        assert_eq!(bad_attached[0].attached, 1);
+    }
+
+    #[test]
+    fn idle_shell_cleanup_respects_ttl_attach_active_runs_and_disable() {
+        let mut tracker = IdleShellCleanupTracker::default();
+        let ttl = 43_200; // 12h
+        let now = 100_000;
+
+        let sessions = vec![
+            // Idle > 12h, unattached, shell -> should kill (works even across worker restart)
+            TmuxSessionSnapshot {
+                name: "agent-t-old-repo".to_string(),
+                attached: 0,
+                activity_epoch: now - ttl - 10,
+                all_panes_idle_shell: true,
+            },
+            // Idle < 12h -> keep
+            TmuxSessionSnapshot {
+                name: "agent-t-fresh-repo".to_string(),
+                attached: 0,
+                activity_epoch: now - 3600,
+                all_panes_idle_shell: true,
+            },
+            // Attached even though activity_epoch is old -> keep & reset clock
+            TmuxSessionSnapshot {
+                name: "agent-t-attached-repo".to_string(),
+                attached: 1,
+                activity_epoch: now - ttl - 100,
+                all_panes_idle_shell: true,
+            },
+            // Running CLI process -> keep
+            TmuxSessionSnapshot {
+                name: "agent-t-busy-repo".to_string(),
+                attached: 0,
+                activity_epoch: now - ttl - 100,
+                all_panes_idle_shell: false,
+            },
+            // In-flight worker run -> keep
+            TmuxSessionSnapshot {
+                name: "agent-t-active-repo".to_string(),
+                attached: 0,
+                activity_epoch: now - ttl - 100,
+                all_panes_idle_shell: true,
+            },
+        ];
+
+        let active: HashSet<String> = ["agent-t-active-repo".to_string()].into_iter().collect();
+        let to_kill = tracker.select_sessions_to_kill(&sessions, &active, now, ttl);
+        assert_eq!(to_kill, vec!["agent-t-old-repo".to_string()]);
+
+        // After read-only attach detaches, session should NOT be killed immediately
+        let after_detach = vec![TmuxSessionSnapshot {
+            name: "agent-t-attached-repo".to_string(),
+            attached: 0,
+            activity_epoch: now - ttl - 100,
+            all_panes_idle_shell: true,
+        }];
+        let to_kill_soon =
+            tracker.select_sessions_to_kill(&after_detach, &HashSet::new(), now + 60, ttl);
+        assert!(to_kill_soon.is_empty());
+
+        // Once full TTL elapses after detach, it becomes eligible
+        let to_kill_later =
+            tracker.select_sessions_to_kill(&after_detach, &HashSet::new(), now + ttl, ttl);
+        assert_eq!(to_kill_later, vec!["agent-t-attached-repo".to_string()]);
+
+        // ttl == 0 disables cleanup completely
+        let disabled = tracker.select_sessions_to_kill(&after_detach, &HashSet::new(), now + ttl, 0);
+        assert!(disabled.is_empty());
     }
 }

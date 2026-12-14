@@ -14,7 +14,7 @@ use runner::{RunnerBackend, TmuxRunner};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{interval, sleep, Duration};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -57,13 +57,21 @@ async fn async_main() -> Result<()> {
     let in_flight_runs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let active_handles: Arc<Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let active_sessions: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
     let idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    // Background idle-hibernation reaper for unattached interactive TUI sessions
+    // Background reaper:
+    // 1) Auto-hibernates unattached idle interactive CLIs to reclaim RAM.
+    // 2) Auto-kills unattached `agent-t-*` tmux sessions that have returned to an idle shell
+    //    prompt for >= `cfg.idle_kill_session_secs` (default 12h; 0 disables).
     let reaper_idle = idle_sessions.clone();
+    let reaper_active_sessions = active_sessions.clone();
+    let idle_kill_session_secs = cfg.idle_kill_session_secs;
     tokio::spawn(async move {
         let mut tick = interval(Duration::from_secs(60));
+        let mut shell_cleanup = runner::IdleShellCleanupTracker::default();
         loop {
             tick.tick().await;
             let mut due = Vec::new();
@@ -77,9 +85,61 @@ async fn async_main() -> Result<()> {
                 }
             }
             for sess in due {
-                if runner::hibernate_session_if_idle(&sess) {
+                let sess_for_hib = sess.clone();
+                let hibernated = tokio::task::spawn_blocking(move || {
+                    runner::hibernate_session_if_idle(&sess_for_hib)
+                })
+                .await
+                .unwrap_or(false);
+                if hibernated {
                     info!("Auto-hibernated idle interactive session: {sess}");
                     reaper_idle.lock().await.remove(&sess);
+                }
+            }
+
+            if idle_kill_session_secs > 0 {
+                let active_snapshot: HashSet<String> = reaper_active_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned()
+                    .collect();
+                let now_epoch = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let sessions = tokio::task::spawn_blocking(runner::list_managed_tmux_sessions)
+                    .await
+                    .unwrap_or_default();
+                let to_kill = shell_cleanup.select_sessions_to_kill(
+                    &sessions,
+                    &active_snapshot,
+                    now_epoch,
+                    idle_kill_session_secs,
+                );
+                for sess in to_kill {
+                    // Re-check active_sessions right before killing to prevent dispatch-vs-kill TOCTOU
+                    let still_active = reaper_active_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .contains_key(&sess);
+                    if still_active {
+                        continue;
+                    }
+                    let sess_for_kill = sess.clone();
+                    let killed = tokio::task::spawn_blocking(move || {
+                        runner::kill_session_if_idle_shell(&sess_for_kill)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if killed {
+                        info!(
+                            "Auto-killed idle shell tmux session (idle >= {}s): {sess}",
+                            idle_kill_session_secs
+                        );
+                        shell_cleanup.forget(&sess);
+                        reaper_idle.lock().await.remove(&sess);
+                    }
                 }
             }
         }
@@ -197,6 +257,7 @@ async fn async_main() -> Result<()> {
                                             seen_runs.clone(),
                                             in_flight_runs.clone(),
                                             active_handles.clone(),
+                                            active_sessions.clone(),
                                             idle_sessions.clone(),
                                         ).await;
                                     }
@@ -233,6 +294,7 @@ async fn handle_hub_command(
     seen_runs: Arc<Mutex<HashSet<String>>>,
     in_flight_runs: Arc<Mutex<HashSet<String>>>,
     active_handles: Arc<Mutex<HashMap<String, (String, tokio::task::JoinHandle<()>)>>>,
+    active_sessions: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     idle_sessions: Arc<Mutex<HashMap<String, (Instant, u64)>>>,
 ) {
     match env.msg_type.as_str() {
@@ -260,6 +322,10 @@ async fn handle_hub_command(
                 }
 
                 let session_for_idle = started.runner_session.clone();
+                let session_guard = ActiveSessionGuard::acquire(
+                    active_sessions.clone(),
+                    started.runner_session.clone(),
+                );
                 idle_sessions.lock().await.remove(&session_for_idle);
                 in_flight_runs.lock().await.insert(req.run_id.clone());
                 let idle_tracker = idle_sessions.clone();
@@ -268,6 +334,7 @@ async fn handle_hub_command(
                 let task_id_key = req.task_id.clone();
                 let run_id_key = req.run_id.clone();
                 let handle = tokio::spawn(async move {
+                    let _session_guard = session_guard;
                     let hibernate_secs = cfg
                         .executors
                         .get(&req.executor)
@@ -357,6 +424,34 @@ async fn handle_hub_command(
             }
         }
         _ => {}
+    }
+}
+
+struct ActiveSessionGuard {
+    sessions: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    session: String,
+}
+
+impl ActiveSessionGuard {
+    fn acquire(sessions: Arc<std::sync::Mutex<HashMap<String, usize>>>, session: String) -> Self {
+        {
+            let mut guard = sessions.lock().unwrap_or_else(|e| e.into_inner());
+            *guard.entry(session.clone()).or_insert(0) += 1;
+        }
+        Self { sessions, session }
+    }
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.session) {
+            if *count <= 1 {
+                guard.remove(&self.session);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
