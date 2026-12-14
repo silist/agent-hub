@@ -83,6 +83,11 @@ async fn async_main() -> Result<()> {
         }
     });
 
+    // Persistent reconnect-safe outbox for task lifecycle events (run_started, log_chunk,
+    // run_finished, deploy_finished) so transient WebSocket drops never lose callbacks.
+    let (outbox_tx, mut outbox_rx) = mpsc::unbounded_channel::<String>();
+    let mut pending_retry: Option<String> = None;
+
     let mut backoff = 1u64;
     loop {
         info!("Connecting to Hub WebSocket: {}", cfg.hub_ws_url);
@@ -97,8 +102,8 @@ async fn async_main() -> Result<()> {
                 backoff = 1;
                 info!("Connected to Hub as worker '{}'", cfg.worker_id);
                 let (mut sink, mut stream) = ws_stream.split();
-                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
 
+                // Always register first on every fresh connection
                 let reg = WorkerRegisterPayload {
                     worker_id: cfg.worker_id.clone(),
                     display_name: cfg.display_name.clone(),
@@ -106,14 +111,30 @@ async fn async_main() -> Result<()> {
                     deploy_targets: cfg.deploy_targets_summary(),
                     active_sessions: runner.list_active_sessions(),
                 };
-                let _ = tx.send(
-                    serde_json::to_string(&WsEnvelope::new(
-                        "register",
-                        serde_json::to_value(&reg)?,
-                    ))?,
-                );
+                let reg_msg = serde_json::to_string(&WsEnvelope::new(
+                    "register",
+                    serde_json::to_value(&reg)?,
+                ))?;
+                if sink.send(Message::Text(reg_msg.into())).await.is_err() {
+                    warn!("Failed to send register frame; reconnecting...");
+                    sleep(Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(30);
+                    continue;
+                }
 
-                let hb_tx = tx.clone();
+                // Flush any message whose send failed on the previous connection
+                if let Some(retry_msg) = pending_retry.take() {
+                    if sink.send(Message::Text(retry_msg.clone().into())).await.is_err() {
+                        pending_retry = Some(retry_msg);
+                        warn!("Failed to resend queued event after reconnect; retrying...");
+                        sleep(Duration::from_secs(backoff)).await;
+                        backoff = (backoff * 2).min(30);
+                        continue;
+                    }
+                }
+
+                // Per-connection heartbeat channel (never buffered across disconnects)
+                let (hb_tx, mut hb_rx) = mpsc::unbounded_channel::<String>();
                 let hb_wid = cfg.worker_id.clone();
                 let hb_runner = runner.clone();
                 let hb_in_flight = in_flight_runs.clone();
@@ -140,29 +161,51 @@ async fn async_main() -> Result<()> {
                     }
                 });
 
+                let mut ping_tick = interval(Duration::from_secs(25));
+                ping_tick.tick().await;
+
                 loop {
                     tokio::select! {
-                        Some(msg_str) = rx.recv() => {
-                            if sink.send(Message::Text(msg_str.into())).await.is_err() {
+                        Some(msg_str) = outbox_rx.recv() => {
+                            if sink.send(Message::Text(msg_str.clone().into())).await.is_err() {
+                                pending_retry = Some(msg_str);
+                                break;
+                            }
+                        }
+                        Some(hb_str) = hb_rx.recv() => {
+                            if sink.send(Message::Text(hb_str.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ = ping_tick.tick() => {
+                            if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
                                 break;
                             }
                         }
                         maybe = stream.next() => {
                             let Some(Ok(msg)) = maybe else { break; };
-                            if let Message::Text(txt) = msg {
-                                if let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt) {
-                                    handle_hub_command(
-                                        env,
-                                        cfg.clone(),
-                                        runner.clone(),
-                                        tx.clone(),
-                                        seen_runs.clone(),
-                                        in_flight_runs.clone(),
-                                        idle_sessions.clone(),
-                                    ).await;
+                            match msg {
+                                Message::Text(txt) => {
+                                    if let Ok(env) = serde_json::from_str::<WsEnvelope>(&txt) {
+                                        handle_hub_command(
+                                            env,
+                                            cfg.clone(),
+                                            runner.clone(),
+                                            outbox_tx.clone(),
+                                            seen_runs.clone(),
+                                            in_flight_runs.clone(),
+                                            idle_sessions.clone(),
+                                        ).await;
+                                    }
                                 }
-                            } else if matches!(msg, Message::Close(_)) {
-                                break;
+                                Message::Ping(data) => {
+                                    if sink.send(Message::Pong(data)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Message::Pong(_) => {}
+                                Message::Close(_) => break,
+                                _ => {}
                             }
                         }
                     }
