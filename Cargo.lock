@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-hub"
-version = "0.2.1"
+version = "0.4.1"
 dependencies = [
  "agent-protocol",
  "anyhow",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "agent-protocol"
-version = "0.2.1"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "serde",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "agent-worker"
-version = "0.2.1"
+version = "0.4.1"
 dependencies = [
  "agent-protocol",
  "anyhow",
